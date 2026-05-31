@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>大文件分片下载 - 支持选目录与断点续传</title>
+  <style>
+    :root {
+      --primary: #4f6ef7;
+      --bg: #f5f7fa;
+      --card: #fff;
+      --text: #333;
+      --border: #e0e0e0;
+      --danger: #e74c3c;
+      --success: #2ecc71;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      background: var(--bg);
+      display: flex;
+      justify-content: center;
+      padding: 40px 20px;
+      color: var(--text);
+    }
+    .container {
+      width: 100%;
+      max-width: 600px;
+      background: var(--card);
+      border-radius: 16px;
+      box-shadow: 0 8px 30px rgba(0,0,0,0.08);
+      padding: 32px;
+    }
+    h1 { font-size: 1.8rem; margin-bottom: 24px; color: #1a1a1a; }
+    .field { margin-bottom: 20px; }
+    label { display: block; font-weight: 500; margin-bottom: 6px; }
+    input[type="text"] {
+      width: 100%;
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 1rem;
+      transition: border 0.2s;
+    }
+    input[type="text"]:focus { outline: none; border-color: var(--primary); }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin: 20px 0; }
+    button {
+      background: var(--primary);
+      color: white;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      cursor: pointer;
+      transition: background 0.2s, opacity 0.2s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover { background: #3b5de7; }
+    button:disabled { background: #b0bec5; cursor: not-allowed; }
+    button.danger { background: var(--danger); }
+    button.danger:hover { background: #c0392b; }
+    .progress-area { margin-top: 20px; }
+    .progress-bar {
+      width: 100%;
+      height: 10px;
+      background: #eee;
+      border-radius: 5px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      background: var(--success);
+      transition: width 0.1s linear;
+    }
+    .stats { display: flex; justify-content: space-between; font-size: 0.9rem; color: #666; }
+    .status { margin-top: 12px; padding: 10px; background: #f1f5f9; border-radius: 8px; font-size: 0.9rem; word-break: break-all; }
+    .error { background: #ffeaea; color: var(--danger); }
+    .tip { font-size: 0.85rem; color: #888; margin-top: 6px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>📁 大文件分片下载器</h1>
+    <div class="field">
+      <label>下载地址 (URL)</label>
+      <input type="text" id="urlInput" placeholder="https://example.com/largefile.zip" value="/file?name=sample.mp4">
+    </div>
+    <div class="field">
+      <label>保存文件名 (可选，留空则自动获取)</label>
+      <input type="text" id="fileNameInput" placeholder="例如：archive.zip">
+    </div>
+
+    <div class="btn-row">
+      <button id="selectDirBtn">📂 选择保存目录</button>
+      <button id="restorePermBtn" class="hidden">🔓 恢复权限</button>
+      <button id="startBtn" disabled>▶ 开始下载</button>
+      <button id="pauseBtn" disabled>⏸ 暂停</button>
+      <button id="resumeBtn" class="hidden">▶ 继续</button>
+      <button id="cancelBtn" class="danger hidden">✖ 取消</button>
+    </div>
+
+    <div id="progressArea" class="progress-area hidden">
+      <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+      <div class="stats">
+        <span id="progressText">0%</span>
+        <span id="sizeText">0 B / 0 B</span>
+      </div>
+    </div>
+
+    <div id="statusMessage" class="status">等待选择目录...</div>
+
+    <div class="tip">
+      ⚠ 必须使用 <strong>HTTPS</strong> 或 <strong>localhost</strong>，且浏览器支持 File System Access API。
+    </div>
+  </div>
+
+  <script>
+    (function() {
+      // DOM 元素
+      const urlInput = document.getElementById('urlInput');
+      const fileNameInput = document.getElementById('fileNameInput');
+      const selectDirBtn = document.getElementById('selectDirBtn');
+      const restorePermBtn = document.getElementById('restorePermBtn');
+      const startBtn = document.getElementById('startBtn');
+      const pauseBtn = document.getElementById('pauseBtn');
+      const resumeBtn = document.getElementById('resumeBtn');
+      const cancelBtn = document.getElementById('cancelBtn');
+      const progressArea = document.getElementById('progressArea');
+      const progressFill = document.getElementById('progressFill');
+      const progressText = document.getElementById('progressText');
+      const sizeText = document.getElementById('sizeText');
+      const statusDiv = document.getElementById('statusMessage');
+
+      // 状态变量
+      let dirHandle = null;          // 用户选择的目录句柄
+      let fileHandle = null;        // 目标文件句柄
+      let writable = null;          // 可写流
+      let totalSize = 0;            // 文件总大小
+      let downloaded = 0;           // 已成功写入的字节数
+      let fileName = '';            // 最终文件名
+      let paused = false;           // 暂停标志
+      let cancelled = false;       // 取消标志
+      let abortController = null;   // 用于取消当前 fetch 请求
+
+      // 每片大小 5MB
+      const CHUNK_SIZE = 5 * 1024 * 1024;
+      const proxyUrl = (rawUrl) => {
+        if (rawUrl.startsWith('/')) return rawUrl;
+        try {
+          const u = new URL(rawUrl);
+          if (u.origin === location.origin) return u.pathname + u.search + u.hash;
+        } catch {}
+        return `/proxy?url=${encodeURIComponent(rawUrl)}`;
+      };
+      const DB_NAME = 'chunk_downloader';
+      const DB_STORE = 'kv';
+      const STATE_KEY = 'state';
+      let pendingRestore = null;
+
+      function openDb() {
+        return new Promise((resolve, reject) => {
+          const request = indexedDB.open(DB_NAME, 1);
+          request.onupgradeneeded = () => {
+            request.result.createObjectStore(DB_STORE, { keyPath: 'key' });
+          };
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      }
+
+      async function idbGet(key) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(DB_STORE, 'readonly');
+          const store = tx.objectStore(DB_STORE);
+          const req = store.get(key);
+          req.onsuccess = () => resolve(req.result ? req.result.value : undefined);
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => db.close();
+        });
+      }
+
+      async function idbSet(key, value) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(DB_STORE, 'readwrite');
+          tx.objectStore(DB_STORE).put({ key, value });
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      }
+
+      async function idbDel(key) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(DB_STORE, 'readwrite');
+          tx.objectStore(DB_STORE).delete(key);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            reject(tx.error);
+          };
+        });
+      }
+
+      async function saveState(patch) {
+        const current = (await idbGet(STATE_KEY)) || {};
+        await idbSet(STATE_KEY, { ...current, ...patch });
+      }
+
+      async function clearState() {
+        await idbDel(STATE_KEY);
+      }
+
+      // ---------- 工具函数 ----------
+      function setStatus(msg, isError = false) {
+        statusDiv.textContent = msg;
+        statusDiv.className = 'status' + (isError ? ' error' : '');
+      }
+
+      function formatBytes(bytes) {
+        if (bytes === 0) return '0 B';
+        const k = 1024;
+        const sizes = ['B', 'KB', 'MB', 'GB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+      }
+
+      function updateProgress() {
+        if (totalSize === 0) return;
+        const percent = ((downloaded / totalSize) * 100).toFixed(1);
+        progressFill.style.width = percent + '%';
+        progressText.textContent = percent + '%';
+        sizeText.textContent = formatBytes(downloaded) + ' / ' + formatBytes(totalSize);
+      }
+
+      // 检测 API 是否可用
+      function checkSupport() {
+        if (!window.isSecureContext) {
+          setStatus('❌ 请在 HTTPS 或 localhost 环境下使用', true);
+          return false;
+        }
+        if (!('showDirectoryPicker' in window)) {
+          setStatus('❌ 当前浏览器不支持 File System Access API', true);
+          return false;
+        }
+        return true;
+      }
+
+      // ---------- 获取文件信息 ----------
+      async function fetchFileInfo(url) {
+        const response = await fetch(proxyUrl(url), { method: 'HEAD' });
+        if (!response.ok) throw new Error(`服务器响应错误: ${response.status}`);
+        const length = response.headers.get('Content-Length');
+        if (!length) throw new Error('服务器未返回 Content-Length，无法分片下载');
+        totalSize = Number(length);
+
+        // 尝试从 Content-Disposition 获取文件名
+        const disposition = response.headers.get('Content-Disposition');
+        if (disposition) {
+          const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+          if (match && match[1]) {
+            let fname = match[1].replace(/['"]/g, '');
+            if (fname) fileName = fname;
+          }
+        }
+        // 如果还没有文件名，则从 URL 路径提取
+        if (!fileName) {
+          try {
+            const urlObj = new URL(url);
+            const path = urlObj.pathname.split('/').pop();
+            if (path) fileName = decodeURIComponent(path);
+          } catch {}
+        }
+        // 最终回退
+        if (!fileName) fileName = 'download.bin';
+
+        // 如果用户指定了文件名，则覆盖
+        if (fileNameInput.value.trim()) {
+          fileName = fileNameInput.value.trim();
+        }
+        return true;
+      }
+
+      async function prepareWithCurrentDir() {
+        if (!dirHandle) throw new Error('未选择目录');
+
+        fileName = fileNameInput.value.trim() || fileName || 'download.bin';
+
+        let existingSize = 0;
+        try {
+          fileHandle = await dirHandle.getFileHandle(fileName, { create: false });
+          const file = await fileHandle.getFile();
+          existingSize = file.size;
+          if (existingSize === totalSize && totalSize > 0) {
+            setStatus(`✅ 文件已存在且完整，无需下载 (${formatBytes(existingSize)})`);
+            downloaded = totalSize;
+            updateProgress();
+            return false;
+          }
+        } catch {
+          fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+          existingSize = 0;
+        }
+
+        downloaded = existingSize;
+        updateProgress();
+        setStatus(`📁 已准备断点，文件: ${fileName}，已下载: ${formatBytes(downloaded)}`);
+        await saveState({ dirHandle, url: urlInput.value, fileName });
+        return true;
+      }
+
+      // ---------- 选择目录并准备文件 ----------
+      async function selectAndPrepare() {
+        if (!checkSupport()) return false;
+
+        // 1. 选择目录
+        dirHandle = await window.showDirectoryPicker();
+        restorePermBtn.classList.add('hidden');
+        pendingRestore = null;
+        await saveState({ dirHandle });
+        return await prepareWithCurrentDir();
+      }
+
+      // ---------- 开始/继续下载 ----------
+      async function downloadChunks() {
+        if (!fileHandle || !dirHandle) throw new Error('未选择目录');
+
+        // 创建可写流（如果已有数据则保留）
+        writable = await fileHandle.createWritable(
+          downloaded > 0 ? { keepExistingData: true } : undefined
+        );
+
+        // 循环下载剩余部分
+        for (let start = downloaded; start < totalSize; start += CHUNK_SIZE) {
+          // 检查是否暂停或取消
+          if (paused || cancelled) {
+            await writable.close();
+            writable = null;
+            return; // 退出循环
+          }
+
+          const end = Math.min(start + CHUNK_SIZE - 1, totalSize - 1);
+          setStatus(`⏳ 下载中 ${formatBytes(start)} - ${formatBytes(end)} ...`);
+
+          // 每次请求使用独立的 AbortController
+          abortController = new AbortController();
+          try {
+            const response = await fetch(proxyUrl(urlInput.value), {
+              headers: { Range: `bytes=${start}-${end}` },
+              signal: abortController.signal
+            });
+
+            if (response.status !== 206) {
+              throw new Error(`分片请求失败: ${response.status}`);
+            }
+
+            const buffer = await response.arrayBuffer();
+
+            // 检查在下载过程中是否被暂停/取消
+            if (paused || cancelled) {
+              await writable.close();
+              writable = null;
+              return;
+            }
+
+            // 写入文件指定位置
+            await writable.write({
+              type: 'write',
+              position: start,
+              data: buffer
+            });
+
+            downloaded += buffer.byteLength;
+            updateProgress();
+            abortController = null; // 请求成功，清除
+
+          } catch (err) {
+            if (err.name === 'AbortError') {
+              // 由暂停/取消触发的中止
+              if (writable) {
+                await writable.close();
+                writable = null;
+              }
+              return;
+            }
+            // 其他网络错误：关闭流，抛出错误
+            if (writable) {
+              await writable.close();
+              writable = null;
+            }
+            throw err;
+          }
+        }
+
+        // 下载完成
+        await writable.close();
+        writable = null;
+        setStatus(`✅ 下载完成！文件已保存至 ${fileName} (${formatBytes(downloaded)})`);
+        resetUIAfterComplete();
+      }
+
+      // ---------- 开始下载（外部调用） ----------
+      async function startDownload() {
+        if (!urlInput.value) {
+          setStatus('❌ 请输入下载地址', true);
+          return;
+        }
+        // 如果还没有选择目录，则先引导选择
+        if (!dirHandle) {
+          setStatus('请先选择保存目录');
+          return;
+        }
+
+        paused = false;
+        cancelled = false;
+        toggleButtons('downloading');
+
+        try {
+          await downloadChunks();
+        } catch (error) {
+          setStatus(`❌ 下载失败: ${error.message}`, true);
+          toggleButtons('paused'); // 让用户可以重试
+        }
+      }
+
+      // ---------- 暂停 ----------
+      function pauseDownload() {
+        paused = true;
+        // 取消当前正在进行的请求
+        if (abortController) {
+          abortController.abort();
+        }
+        toggleButtons('paused');
+        setStatus(`⏸ 已暂停，已下载 ${formatBytes(downloaded)}，可随时继续`);
+      }
+
+      // ---------- 继续 ----------
+      async function resumeDownload() {
+        if (!dirHandle || !fileHandle) {
+          setStatus('目录句柄丢失，请重新选择目录', true);
+          toggleButtons('idle');
+          return;
+        }
+        paused = false;
+        cancelled = false;
+        toggleButtons('downloading');
+        try {
+          // 重新打开可写流并继续循环
+          await downloadChunks();
+        } catch (error) {
+          setStatus(`❌ 恢复下载失败: ${error.message}`, true);
+          toggleButtons('paused');
+        }
+      }
+
+      // ---------- 取消 ----------
+      async function cancelDownload() {
+        cancelled = true;
+        if (abortController) {
+          abortController.abort();
+        }
+        // 关闭流（如果还开着）
+        if (writable) {
+          try { await writable.close(); } catch {}
+          writable = null;
+        }
+        resetAllState();
+        await clearState();
+        progressArea.classList.add('hidden');
+        setStatus('⏹ 下载已取消');
+        toggleButtons('idle');
+      }
+
+      // ---------- UI 状态切换 ----------
+      function toggleButtons(state) {
+        const idle = state === 'idle';
+        const downloading = state === 'downloading';
+        const pausedState = state === 'paused';
+
+        selectDirBtn.disabled = !idle;
+        restorePermBtn.classList.toggle('hidden', !(idle && pendingRestore));
+        startBtn.classList.toggle('hidden', !idle);
+        pauseBtn.classList.toggle('hidden', !downloading);
+        resumeBtn.classList.toggle('hidden', !pausedState);
+        cancelBtn.classList.toggle('hidden', idle);
+
+        // 开始按钮在 idle 时可用，且需要已选目录
+        startBtn.disabled = !dirHandle;
+      }
+
+      function resetUIAfterComplete() {
+        toggleButtons('idle');
+        progressArea.classList.remove('hidden');
+      }
+
+      function resetAllState() {
+        dirHandle = null;
+        fileHandle = null;
+        writable = null;
+        totalSize = 0;
+        downloaded = 0;
+        paused = false;
+        cancelled = false;
+        abortController = null;
+        progressFill.style.width = '0%';
+        progressText.textContent = '0%';
+        sizeText.textContent = '0 B / 0 B';
+      }
+
+      // ---------- 事件绑定 ----------
+      selectDirBtn.addEventListener('click', async () => {
+        if (!checkSupport()) return;
+        try {
+          // 先获取文件信息（如果还没有获取过）
+          if (totalSize === 0) {
+            setStatus('🔍 正在获取文件信息...');
+            await fetchFileInfo(urlInput.value);
+          }
+          const ready = await selectAndPrepare();
+          if (ready !== false) {
+            toggleButtons('idle');
+            progressArea.classList.remove('hidden');
+            startBtn.disabled = false;
+            updateProgress();
+          }
+        } catch (err) {
+          setStatus(`❌ 选择目录失败: ${err.message}`, true);
+          resetAllState();
+        }
+      });
+
+      restorePermBtn.addEventListener('click', async () => {
+        if (!pendingRestore) return;
+        try {
+          const perm = await pendingRestore.dirHandle.requestPermission({ mode: 'readwrite' });
+          if (perm !== 'granted') {
+            setStatus('❌ 未授予目录访问权限，无法自动续传', true);
+            return;
+          }
+          setStatus('🔓 权限已恢复，正在准备断点...');
+          dirHandle = pendingRestore.dirHandle;
+          urlInput.value = pendingRestore.url || urlInput.value;
+          if (pendingRestore.fileName) fileNameInput.value = pendingRestore.fileName;
+          await fetchFileInfo(urlInput.value);
+          await prepareWithCurrentDir();
+          progressArea.classList.remove('hidden');
+          pendingRestore = null;
+          toggleButtons('idle');
+        } catch (err) {
+          setStatus(`❌ 恢复权限失败: ${err.message}`, true);
+        }
+      });
+
+      startBtn.addEventListener('click', startDownload);
+      pauseBtn.addEventListener('click', pauseDownload);
+      resumeBtn.addEventListener('click', resumeDownload);
+      cancelBtn.addEventListener('click', cancelDownload);
+
+      // 初始化检查
+      if (!checkSupport()) {
+        selectDirBtn.disabled = true;
+        startBtn.disabled = true;
+      }
+
+      // 文件名字段变化时更新变量
+      fileNameInput.addEventListener('input', () => {
+        if (fileNameInput.value.trim()) {
+          fileName = fileNameInput.value.trim();
+        }
+        if (dirHandle) {
+          saveState({ fileName: fileNameInput.value.trim() || fileName }).catch(() => {});
+        }
+      });
+
+      urlInput.addEventListener('input', () => {
+        if (dirHandle) {
+          saveState({ url: urlInput.value }).catch(() => {});
+        }
+      });
+
+      (async () => {
+        if (!checkSupport()) return;
+        try {
+          const saved = await idbGet(STATE_KEY);
+          if (!saved || !saved.dirHandle) return;
+
+          const dir = saved.dirHandle;
+          const perm = await dir.queryPermission({ mode: 'readwrite' });
+          if (perm === 'granted') {
+            dirHandle = dir;
+            urlInput.value = saved.url || urlInput.value;
+            if (saved.fileName) fileNameInput.value = saved.fileName;
+            setStatus('🔄 已自动恢复上次任务，正在获取文件信息...');
+            await fetchFileInfo(urlInput.value);
+            await prepareWithCurrentDir();
+            progressArea.classList.remove('hidden');
+            toggleButtons('idle');
+            return;
+          }
+
+          if (perm === 'prompt') {
+            pendingRestore = { dirHandle: dir, url: saved.url, fileName: saved.fileName };
+            setStatus('🔄 检测到上次下载任务，点击“恢复权限”即可自动续传');
+            toggleButtons('idle');
+            return;
+          }
+
+          await clearState();
+        } catch {
+          await clearState();
+        }
+      })();
+
+      // 提示用户步骤
+      setStatus('1. 输入下载地址 → 2. 选择保存目录 → 3. 开始下载');
+    })();
+  </script>
+</body>
+</html>
